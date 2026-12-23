@@ -48,12 +48,11 @@ this version because audio is sent as low-latency UDP packets.
 
 ## Latency and network notes
 
-Audio is sent in 5 ms chunks instead of being accumulated in a large TCP
-buffer. The receiver drops queued stale packets to avoid growing lag after a
-playback stall. UDP minimizes buffering delay, but a lost packet can briefly
-interrupt audio. For reliable automatic discovery, allow Python through the PC
-firewall on the USB-tether/private network. If discovery is blocked by the
-tethering network or firewall, enter the receiver IP shown by `receiver.py`.
+Audio is sent in 10 ms chunks instead of being accumulated in a large TCP
+buffer. UDP minimizes buffering delay, but a lost packet can briefly interrupt
+audio. For reliable automatic discovery, allow Python through the PC firewall
+on the connected network. If discovery is blocked by the network or firewall,
+enter the receiver IP shown by `receiver.py`.
 
 Bluetooth headphones can add latency independently of this program. This
 change minimizes the buffering controlled by the scripts; it cannot remove

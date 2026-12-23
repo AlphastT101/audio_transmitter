@@ -10,7 +10,7 @@ import utils
 AUDIO_PORT = 9678
 DISCOVERY_PORT = 9679
 DISCOVERY_INTERVAL = 1.0
-CHUNK_FRAMES = 240
+CHUNK_FRAMES = 480
 
 
 def create_discovery_sockets():

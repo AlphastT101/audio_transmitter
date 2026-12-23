@@ -7,7 +7,7 @@ import utils
 
 AUDIO_PORT = 9678
 DISCOVERY_PORT = 9679
-CHUNK_FRAMES = 240
+CHUNK_FRAMES = 480
 STREAM_FORMAT = pyaudio.paInt16
 
 
@@ -33,6 +33,7 @@ def run_socket_connection(port, audio_stream, sample_rate, channels):
             print()
 
             malformed_packet_reported = False
+            transmitter_address = None
             while True:
                 readable, _, _ = select.select(
                     [audio_socket, discovery_socket], [], [], 1.0
@@ -44,14 +45,18 @@ def run_socket_connection(port, audio_stream, sample_rate, channels):
                             discovery_socket.sendto(discovery_response, address)
                         continue
 
-                    data, _ = audio_socket.recvfrom(4096)
-                    while select.select([audio_socket], [], [], 0)[0]:
-                        data, _ = audio_socket.recvfrom(4096)
+                    data, address = audio_socket.recvfrom(4096)
                     if len(data) != expected_packet_size:
                         if not malformed_packet_reported:
                             print("Ignoring an audio packet with an unexpected size.")
                             malformed_packet_reported = True
                         continue
+                    if transmitter_address != address[0]:
+                        if transmitter_address is None:
+                            print(f"Transmitter connected from {address[0]}.")
+                        else:
+                            print(f"Transmitter changed to {address[0]}.")
+                        transmitter_address = address[0]
                     audio_stream.write(data, exception_on_underflow=False)
 
 

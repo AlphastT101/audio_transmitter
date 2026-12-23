@@ -19,8 +19,9 @@ def get_local_ipv4_addresses():
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-NetIPAddress -AddressFamily IPv4 | "
-                    "ForEach-Object { $_.IPAddress }",
+                    "Get-NetIPConfiguration | "
+                    "Where-Object { $_.NetAdapter.Status -eq 'Up' } | "
+                    "ForEach-Object { $_.IPv4Address.IPAddress }",
                 ],
                 check=True,
                 capture_output=True,
@@ -147,28 +148,40 @@ def handle_device_selection(selected_device_id_str, valid_devices):
     :return: the final device ID selection, which is guaranteed to be valid
              (integer)
     """
-    if selected_device_id_str is None:
-        # no ID specified
-        valid_device_selected = False
-    else:
-        # device ID is specified, check if valid
-        selected_device_id = int(selected_device_id_str)
-        if selected_device_id in valid_devices:
-            valid_device_selected = True
+    if not valid_devices:
+        raise ValueError("No output devices are available for selection.")
+
+    if selected_device_id_str is not None:
+        try:
+            selected_device_id = int(selected_device_id_str)
+        except ValueError:
+            print(f"Invalid device ID given ({selected_device_id_str}).")
         else:
-            valid_device_selected = False
-            print('Invalid device ID given (' + str(selected_device_id) + ').')
+            if selected_device_id in valid_devices:
+                return selected_device_id
+            print(f"Invalid device ID given ({selected_device_id}).")
 
-    if not valid_device_selected:
-        # device ID invalid or not specified, prompt for selection
-        print('\033[36mAvailable devices:')
-        print_device_dict(valid_devices)
-        print()
-        selected_device_id = int(input('Choose a device as a speaker from the list above: \033[0m'))
-        while selected_device_id not in valid_devices:
-            selected_device_id = int(input('Invalid device ID, please try again: '))
+    default_device_id = next(iter(valid_devices))
+    print('\033[36mAvailable devices:')
+    print_device_dict(valid_devices)
+    print()
+    while True:
+        selection = input(
+            "Choose a device as a speaker, or press Enter to use "
+            f"{default_device_id}: \033[0m"
+        ).strip()
+        if not selection:
+            return default_device_id
 
-    return selected_device_id
+        try:
+            selected_device_id = int(selection)
+        except ValueError:
+            print("Please enter a device number or press Enter for the default.")
+            continue
+
+        if selected_device_id in valid_devices:
+            return selected_device_id
+        print(f"Invalid device ID ({selected_device_id}), please try again.")
 
 def get_lan_ip(socket):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
