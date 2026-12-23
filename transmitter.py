@@ -1,3 +1,4 @@
+import array
 import select
 import socket
 import threading
@@ -11,6 +12,15 @@ AUDIO_PORT = 9678
 DISCOVERY_PORT = 9679
 DISCOVERY_INTERVAL = 1.0
 CHUNK_FRAMES = 480
+SILENCE_PEAK_THRESHOLD = 64
+SILENCE_BLOCKS_BEFORE_SUPPRESSION = 5
+
+
+def is_silent(audio_data):
+    samples = array.array("h")
+    samples.frombytes(audio_data)
+    peak = max((abs(sample) for sample in samples), default=0)
+    return peak <= SILENCE_PEAK_THRESHOLD
 
 
 def create_discovery_sockets():
@@ -45,12 +55,20 @@ def audio_callback(indata, frames, time_info, status, state):
     if status:
         print(f"Audio input status: {status}")
 
+    audio_data = indata.tobytes()
+    if is_silent(audio_data):
+        state["quiet_blocks"] += 1
+        if state["quiet_blocks"] >= SILENCE_BLOCKS_BEFORE_SUPPRESSION:
+            return
+    else:
+        state["quiet_blocks"] = 0
+
     with state["lock"]:
         destination = state["destination"]
 
     if destination is not None:
         try:
-            state["audio_socket"].sendto(indata.tobytes(), destination)
+            state["audio_socket"].sendto(audio_data, destination)
         except OSError as error:
             print(f"Audio send error: {error}")
 
@@ -177,6 +195,7 @@ def main():
         "audio_config": None,
         "destination": None,
         "lock": threading.Lock(),
+        "quiet_blocks": 0,
     }
     stop_event = threading.Event()
     found_event = threading.Event()
