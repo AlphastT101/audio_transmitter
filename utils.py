@@ -1,5 +1,58 @@
+import ipaddress
+import socket
+import subprocess
+import sys
+
+
 DISCOVERY_REQUEST = b"AUDIO_TRANSMITTER_DISCOVER_V1"
 DISCOVERY_RESPONSE_PREFIX = "AUDIO_RECEIVER_V1"
+
+
+def get_local_ipv4_addresses():
+    addresses = set()
+
+    if sys.platform == "win32":
+        try:
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetIPAddress -AddressFamily IPv4 | "
+                    "ForEach-Object { $_.IPAddress }",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            candidates = result.stdout.splitlines()
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Could not enumerate Windows network interfaces: {error}")
+            candidates = []
+
+        for candidate in candidates:
+            try:
+                address = ipaddress.ip_address(candidate.strip())
+            except ValueError:
+                continue
+            if address.version == 4 and not address.is_loopback:
+                addresses.add(str(address))
+
+    if not addresses:
+        try:
+            records = socket.getaddrinfo(
+                socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM
+            )
+            for record in records:
+                address = ipaddress.ip_address(record[4][0])
+                if not address.is_loopback and not address.is_unspecified:
+                    addresses.add(str(address))
+        except (OSError, ValueError) as error:
+            print(f"Could not enumerate local IPv4 addresses: {error}")
+
+    return sorted(addresses)
 
 
 def make_discovery_response(sample_rate, channels, audio_port):

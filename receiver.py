@@ -7,7 +7,7 @@ import utils
 
 AUDIO_PORT = 9678
 DISCOVERY_PORT = 9679
-CHUNK_FRAMES = 480
+CHUNK_FRAMES = 240
 STREAM_FORMAT = pyaudio.paInt16
 
 
@@ -18,7 +18,7 @@ def run_socket_connection(port, audio_stream, sample_rate, channels):
     )
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as audio_socket:
-        audio_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        audio_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
         audio_socket.bind(("", int(port)))
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery_socket:
@@ -45,6 +45,8 @@ def run_socket_connection(port, audio_stream, sample_rate, channels):
                         continue
 
                     data, _ = audio_socket.recvfrom(4096)
+                    while select.select([audio_socket], [], [], 0)[0]:
+                        data, _ = audio_socket.recvfrom(4096)
                     if len(data) != expected_packet_size:
                         if not malformed_packet_reported:
                             print("Ignoring an audio packet with an unexpected size.")
@@ -74,6 +76,10 @@ def main():
             output=True,
             frames_per_buffer=CHUNK_FRAMES,
             output_device_index=selected_device_id,
+        )
+        print(
+            "PortAudio-reported output latency: "
+            f"{stream.get_output_latency() * 1000:.0f} ms"
         )
 
         run_socket_connection(AUDIO_PORT, stream, sample_rate, channels)

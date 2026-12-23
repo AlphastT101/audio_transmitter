@@ -1,3 +1,4 @@
+import select
 import socket
 import threading
 import time
@@ -9,7 +10,35 @@ import utils
 AUDIO_PORT = 9678
 DISCOVERY_PORT = 9679
 DISCOVERY_INTERVAL = 1.0
-CHUNK_FRAMES = 480
+CHUNK_FRAMES = 240
+
+
+def create_discovery_sockets():
+    broadcast_sockets = []
+    local_addresses = utils.get_local_ipv4_addresses()
+
+    for local_address in local_addresses:
+        discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            discovery_socket.bind((local_address, 0))
+            broadcast_sockets.append(discovery_socket)
+        except OSError as error:
+            discovery_socket.close()
+            print(f"Could not search on interface {local_address}: {error}")
+
+    if not broadcast_sockets:
+        discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        broadcast_sockets.append(discovery_socket)
+        print("No individual interfaces found; using the default network route.")
+
+    unicast_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    for discovery_socket in broadcast_sockets + [unicast_socket]:
+        discovery_socket.setblocking(False)
+
+    return broadcast_sockets, unicast_socket
 
 
 def audio_callback(indata, frames, time_info, status, state):
@@ -27,48 +56,90 @@ def audio_callback(indata, frames, time_info, status, state):
 
 
 def discover_receiver(state, manual_ip, stop_event, found_event):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery_socket:
-        discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        discovery_socket.settimeout(0.25)
-
+    broadcast_sockets, unicast_socket = create_discovery_sockets()
+    discovery_sockets = broadcast_sockets + [unicast_socket]
+    responder_last_seen = {}
+    responder_configs = {}
+    try:
         while not stop_event.is_set():
-            targets = [("255.255.255.255", DISCOVERY_PORT)]
-            if manual_ip:
-                targets.append((manual_ip, DISCOVERY_PORT))
-            for target in targets:
+            for discovery_socket in broadcast_sockets:
                 try:
-                    discovery_socket.sendto(utils.DISCOVERY_REQUEST, target)
+                    discovery_socket.sendto(
+                        utils.DISCOVERY_REQUEST,
+                        ("255.255.255.255", DISCOVERY_PORT),
+                    )
                 except OSError as error:
-                    print(f"Discovery send error to {target[0]}: {error}")
+                    print(f"Discovery send error: {error}")
+
+            unicast_targets = set()
+            if manual_ip:
+                unicast_targets.add(manual_ip)
+            with state["lock"]:
+                if state["destination"] is not None:
+                    unicast_targets.add(state["destination"][0])
+            for target_ip in unicast_targets:
+                try:
+                    unicast_socket.sendto(
+                        utils.DISCOVERY_REQUEST, (target_ip, DISCOVERY_PORT)
+                    )
+                except OSError as error:
+                    print(f"Discovery send error to {target_ip}: {error}")
 
             deadline = time.monotonic() + DISCOVERY_INTERVAL
             while not stop_event.is_set() and time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
                 try:
-                    response, address = discovery_socket.recvfrom(1024)
-                except socket.timeout:
-                    continue
+                    readable, _, _ = select.select(
+                        discovery_sockets, [], [], min(0.25, remaining)
+                    )
                 except OSError as error:
-                    if not stop_event.is_set():
+                    print(f"Discovery wait error: {error}")
+                    break
+                if not readable:
+                    continue
+
+                for discovery_socket in readable:
+                    try:
+                        response, address = discovery_socket.recvfrom(1024)
+                    except OSError as error:
                         # Windows surfaces unreachable UDP broadcasts as WSAECONNRESET.
                         if getattr(error, "winerror", None) == 10054:
                             continue
-                        print(f"Discovery receive error: {error}")
-                    break
+                        if not stop_event.is_set():
+                            print(f"Discovery receive error: {error}")
+                        continue
 
-                config = utils.parse_discovery_response(response)
-                if config is None:
-                    continue
+                    config = utils.parse_discovery_response(response)
+                    if config is None:
+                        continue
 
-                sample_rate, channels, audio_port = config
-                destination = (address[0], audio_port)
-                with state["lock"]:
-                    if state["audio_config"] is None:
-                        state["audio_config"] = (sample_rate, channels)
-                    changed = state["destination"] != destination
-                    state["destination"] = destination
-                if changed:
-                    print(f"Receiver found at {destination[0]}:{audio_port}")
-                found_event.set()
+                    sample_rate, channels, audio_port = config
+                    destination = (address[0], audio_port)
+                    now = time.monotonic()
+                    responder_last_seen[destination] = now
+                    responder_configs[destination] = (sample_rate, channels)
+
+                    with state["lock"]:
+                        current_destination = state["destination"]
+                        current_seen = responder_last_seen.get(current_destination, 0)
+                        if (
+                            current_destination is None
+                            or now - current_seen > DISCOVERY_INTERVAL * 3
+                        ):
+                            destination = max(
+                                responder_last_seen,
+                                key=responder_last_seen.get,
+                            )
+                            state["destination"] = destination
+                            if state["audio_config"] is None:
+                                state["audio_config"] = responder_configs[destination]
+                            print(
+                                f"Receiver found at {destination[0]}:{destination[1]}"
+                            )
+                    found_event.set()
+    finally:
+        for discovery_socket in discovery_sockets:
+            discovery_socket.close()
 
 
 def select_input_device():
@@ -134,6 +205,7 @@ def main():
             ),
             channels=channels,
             samplerate=sample_rate,
+            latency="low",
             dtype="int16",
             blocksize=CHUNK_FRAMES,
             device=selected_device,
