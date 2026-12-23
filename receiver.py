@@ -1,73 +1,89 @@
-import sys
-import utils
+import select
 import socket
+
 import pyaudio
 
-# default configuration parameters
+import utils
+
+AUDIO_PORT = 9678
+DISCOVERY_PORT = 9679
+CHUNK_FRAMES = 480
 STREAM_FORMAT = pyaudio.paInt16
-BUFFER_SIZE = 65536
 
 
-def run_socket_connection(port, audio_stream):
-    while True:
-        try:
+def run_socket_connection(port, audio_stream, sample_rate, channels):
+    expected_packet_size = CHUNK_FRAMES * channels * 2
+    discovery_response = utils.make_discovery_response(
+        sample_rate, channels, port
+    )
 
-            # Create and bind the server socket
-            serversocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            serversocket.bind(('', int(port)))
-            serversocket.listen(5)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as audio_socket:
+        audio_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        audio_socket.bind(("", int(port)))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery_socket:
+            discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            discovery_socket.bind(("", DISCOVERY_PORT))
 
             print()
             ip = utils.get_lan_ip(socket)
-            print(f"Your LAN IP: \033[95m{ip}\033[0m")
-            print(f"Your PORT: \033[95m{port}\033[0m")
+            print(f"Your LAN IP (optional): \033[95m{ip}\033[0m")
+            print(f"Audio port: \033[95m{port}\033[0m")
+            print("Waiting for the transmitter; discovery stays active...")
             print()
 
-            print("Waiting for the transmitter to connect...")
-            transmitter, addr = serversocket.accept()
-            print('Transmitter connected, started audio stream.')
-
+            malformed_packet_reported = False
             while True:
-                data = transmitter.recv(BUFFER_SIZE)
-                if not data: break
-                audio_stream.write(data)
+                readable, _, _ = select.select(
+                    [audio_socket, discovery_socket], [], [], 1.0
+                )
+                for ready_socket in readable:
+                    if ready_socket is discovery_socket:
+                        request, address = discovery_socket.recvfrom(1024)
+                        if request == utils.DISCOVERY_REQUEST:
+                            discovery_socket.sendto(discovery_response, address)
+                        continue
 
-        except (ConnectionResetError, ConnectionAbortedError) as e:
-            print(f"Connection error: {str(e)}")
-        finally:
-            serversocket.close()
-            break
-
+                    data, _ = audio_socket.recvfrom(4096)
+                    if len(data) != expected_packet_size:
+                        if not malformed_packet_reported:
+                            print("Ignoring an audio packet with an unexpected size.")
+                            malformed_packet_reported = True
+                        continue
+                    audio_stream.write(data, exception_on_underflow=False)
 
 
 def main():
-
     audio = pyaudio.PyAudio()
-    output_devices = utils.get_output_devices(audio)
-    if len(output_devices) == 0:
-        print('No output device found')
-        sys.exit()
-
-    selected_device_id = utils.handle_device_selection(None, output_devices)
-    selected_device_info = output_devices[selected_device_id]
-    # print('You have selected:', selected_device_info) uncomment this line if u want more info  about the device
-
-    channels = max(selected_device_info["maxInputChannels"],
-                   selected_device_info["maxOutputChannels"])
-
+    stream = None
     try:
-        stream = audio.open(format=STREAM_FORMAT,
-                            channels=channels,
-                            rate=int(selected_device_info["defaultSampleRate"]),
-                            output=True,
-                            frames_per_buffer=BUFFER_SIZE,
-                            output_device_index=selected_device_id)
+        output_devices = utils.get_output_devices(audio)
+        if not output_devices:
+            print("No output device found.")
+            return
 
-        run_socket_connection(9678, stream)
+        selected_device_id = utils.handle_device_selection(None, output_devices)
+        selected_device_info = output_devices[selected_device_id]
+        channels = min(2, int(selected_device_info["maxOutputChannels"]))
+        sample_rate = int(round(selected_device_info["defaultSampleRate"]))
 
+        stream = audio.open(
+            format=STREAM_FORMAT,
+            channels=channels,
+            rate=sample_rate,
+            output=True,
+            frames_per_buffer=CHUNK_FRAMES,
+            output_device_index=selected_device_id,
+        )
+
+        run_socket_connection(AUDIO_PORT, stream, sample_rate, channels)
+    except KeyboardInterrupt:
+        print("\nShutting down.")
     finally:
-        print('Shutting down')
-        stream.close()
+        if stream is not None:
+            stream.close()
         audio.terminate()
 
-main()
+
+if __name__ == "__main__":
+    main()

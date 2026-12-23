@@ -1,3 +1,32 @@
+DISCOVERY_REQUEST = b"AUDIO_TRANSMITTER_DISCOVER_V1"
+DISCOVERY_RESPONSE_PREFIX = "AUDIO_RECEIVER_V1"
+
+
+def make_discovery_response(sample_rate, channels, audio_port):
+    return (
+        f"{DISCOVERY_RESPONSE_PREFIX}|{sample_rate}|{channels}|{audio_port}"
+    ).encode("ascii")
+
+
+def parse_discovery_response(data):
+    try:
+        prefix, sample_rate, channels, audio_port = data.decode("ascii").split("|")
+        sample_rate = int(sample_rate)
+        channels = int(channels)
+        audio_port = int(audio_port)
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+    if (
+        prefix != DISCOVERY_RESPONSE_PREFIX
+        or sample_rate <= 0
+        or channels not in (1, 2)
+        or not 1 <= audio_port <= 65535
+    ):
+        return None
+    return sample_rate, channels, audio_port
+
+
 def get_wasapi_devices(pyaudio):
     """
     Get available WASAPI devices.
@@ -89,11 +118,9 @@ def handle_device_selection(selected_device_id_str, valid_devices):
     return selected_device_id
 
 def get_lan_ip(socket):
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        lan_ip = s.getsockname()[0]
-        s.close()
-        return lan_ip
-    except Exception as e:
-        return f"Error: {e}"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+        except OSError as e:
+            return f"Unavailable ({e})"

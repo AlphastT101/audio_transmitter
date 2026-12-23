@@ -1,63 +1,153 @@
 import socket
+import threading
+import time
+
 import sounddevice as sd
 
-BUFFER_SIZE = 1024
-SAMPLE_RATE = 48000
+import utils
 
-def audio_callback(indata, frames, time, status, sock):
-    try:
-        if status:
-            print(status)
-        sock.send(indata.tobytes())
-    except Exception as e:
-        print(f"Error: {e}")
-        exit(0)
+AUDIO_PORT = 9678
+DISCOVERY_PORT = 9679
+DISCOVERY_INTERVAL = 1.0
+CHUNK_FRAMES = 480
+
+
+def audio_callback(indata, frames, time_info, status, state):
+    if status:
+        print(f"Audio input status: {status}")
+
+    with state["lock"]:
+        destination = state["destination"]
+
+    if destination is not None:
+        try:
+            state["audio_socket"].sendto(indata.tobytes(), destination)
+        except OSError as error:
+            print(f"Audio send error: {error}")
+
+
+def discover_receiver(state, manual_ip, stop_event, found_event):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as discovery_socket:
+        discovery_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        discovery_socket.settimeout(0.25)
+
+        while not stop_event.is_set():
+            targets = [("255.255.255.255", DISCOVERY_PORT)]
+            if manual_ip:
+                targets.append((manual_ip, DISCOVERY_PORT))
+            for target in targets:
+                try:
+                    discovery_socket.sendto(utils.DISCOVERY_REQUEST, target)
+                except OSError as error:
+                    print(f"Discovery send error to {target[0]}: {error}")
+
+            deadline = time.monotonic() + DISCOVERY_INTERVAL
+            while not stop_event.is_set() and time.monotonic() < deadline:
+                try:
+                    response, address = discovery_socket.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError as error:
+                    if not stop_event.is_set():
+                        # Windows surfaces unreachable UDP broadcasts as WSAECONNRESET.
+                        if getattr(error, "winerror", None) == 10054:
+                            continue
+                        print(f"Discovery receive error: {error}")
+                    break
+
+                config = utils.parse_discovery_response(response)
+                if config is None:
+                    continue
+
+                sample_rate, channels, audio_port = config
+                destination = (address[0], audio_port)
+                with state["lock"]:
+                    if state["audio_config"] is None:
+                        state["audio_config"] = (sample_rate, channels)
+                    changed = state["destination"] != destination
+                    state["destination"] = destination
+                if changed:
+                    print(f"Receiver found at {destination[0]}:{audio_port}")
+                found_event.set()
+
+
+def select_input_device():
+    devices = sd.query_devices()
+    print(f"\033[36mAvailable devices:\n{devices}\033[0m")
+
+    stereo_device = next(
+        (index for index, device in enumerate(devices) if "Stereo" in device["name"]),
+        None,
+    )
+    if stereo_device is not None:
+        selection = input(
+            "\033[34mPress Enter to use the detected stereo device, "
+            "or enter a device number: \033[0m"
+        ).strip()
+        return int(selection) if selection else stereo_device
+
+    print("No stereo device detected. Select a capture device manually.")
+    return int(input("Enter the device number: "))
+
 
 def main():
-    print()
-    devices = sd.query_devices()
-    print(f"\033[36mAvailable devices:\n {devices}\033[0m")
-
-    # Find the stereo device
-    stereo_device = None
-    for index, device in enumerate(devices):
-        if "Stereo" in device['name']:
-            stereo_device = index
-            print()
-            print(f"\033[34mDetected {index} as the stereo speaker: {device['name']}\033[0m")
-            break
-
-    if stereo_device is not None:
-        user_input = input("\033[34mJust hit Enter to continue with this device, or enter a number to select a custom one (hit Enter if you don't know what you're doing):\033[0m")
-        if user_input.strip():
-            selected_device = int(user_input)
-        else:
-            selected_device = stereo_device
-    else:
-        print("No stereo device detected. Please select a device manually.")
-        selected_device = int(input("Enter the device number: "))
-
-    print()
-    addr = input("Enter the LAN IP address of the receiver device(the ip that is printed after running receiver.py on the target device): ")
-
-    # Connect to the detected receiver
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    print("Connecting to the receiver...")
+    selected_device = select_input_device()
+    entered_ip = input(
+        "Receiver IP (optional; press Enter for automatic discovery): "
+    ).strip()
     try:
-        sock.connect((addr, 9678))
-        print("Connected, started audio stream.")
+        manual_ip = socket.gethostbyname(entered_ip) if entered_ip else None
+    except OSError as error:
+        print(f"Invalid receiver address: {error}")
+        return
 
-        with sd.InputStream(callback=lambda indata, frames, time, status: audio_callback(indata, frames, time, status, sock),
-                            channels=2,  # Stereo
-                            samplerate=SAMPLE_RATE,
-                            dtype='int16',
-                            blocksize=BUFFER_SIZE,
-                            device=selected_device):
-            input('Press Enter to stop streaming...')
-    except Exception as e:
-        print(f"Error during connection or streaming: {e}")
+    state = {
+        "audio_socket": socket.socket(socket.AF_INET, socket.SOCK_DGRAM),
+        "audio_config": None,
+        "destination": None,
+        "lock": threading.Lock(),
+    }
+    stop_event = threading.Event()
+    found_event = threading.Event()
+    discovery_thread = threading.Thread(
+        target=discover_receiver,
+        args=(state, manual_ip, stop_event, found_event),
+        daemon=True,
+    )
+
+    print("Searching for the receiver...")
+    discovery_thread.start()
+    try:
+        while not found_event.wait(0.25):
+            pass
+
+        with state["lock"]:
+            sample_rate, channels = state["audio_config"]
+        print(
+            f"Streaming {sample_rate} Hz, {channels}-channel audio "
+            f"in {CHUNK_FRAMES}-frame packets."
+        )
+
+        with sd.InputStream(
+            callback=lambda indata, frames, time_info, status: audio_callback(
+                indata, frames, time_info, status, state
+            ),
+            channels=channels,
+            samplerate=sample_rate,
+            dtype="int16",
+            blocksize=CHUNK_FRAMES,
+            device=selected_device,
+        ):
+            input("Press Enter to stop streaming...")
+    except KeyboardInterrupt:
+        print("\nStopping audio stream.")
+    except Exception as error:
+        print(f"Audio streaming error: {error}")
     finally:
-        sock.close()
+        stop_event.set()
+        discovery_thread.join(timeout=1.5)
+        state["audio_socket"].close()
+
 
 if __name__ == "__main__":
     main()
